@@ -17,15 +17,17 @@ dependencies:
   - opencv
   - pip
   - setuptools
-  - transformers>=4.40,<5.0
+  - transformers>=4.40,<4.47
   - pip:
+    - transformers>=4.40,<4.47  
     - wandb
     - SciencePlots
     - hydra-core
     - hydra-list-sweeper
     - plotly
     - scikit-learn-extra
-    - datasets
+    - datasets>=2.19,<3.2
+    - pyarrow>=15,<18
     - numpy==1.26.4
     - pandas
     - git+https://github.com/MilesCranmer/PySR.git
