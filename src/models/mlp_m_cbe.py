@@ -66,7 +66,8 @@ class MLPMCBE(BaseModel):
         self.memory_size = memory_size
         self.l1_coeff = l1_coeff
         self.threshold = threshold
-        self.phase = 'standard_training'
+        self.stage = 'training'
+        self.phase = None  # set by the Engine ('train'/'val'/'test'), read by BaseModel._process_concepts
 
         # Instantiate the selector
         self.classifier_selector = SelectorModel(
@@ -121,7 +122,7 @@ class MLPMCBE(BaseModel):
         """Standard CBM loss with L1 regularization on blackbox predictor weights."""
         loss = self.concept_based_loss(y_hat, y, c_hat, c)
 
-        if self.phase == 'standard_training':            
+        if self.stage == 'training':
             # L1 regularization on blackbox predictor weights
             l1_norm = sum(p.abs().sum() for p in self.predictor.parameters())
             loss += self.l1_coeff * l1_norm
@@ -141,7 +142,7 @@ class MLPMCBE(BaseModel):
             param.register_hook(lambda grad, mask=mask: grad * mask.to(grad.device))
 
         # From now on we do not want to regularize the weights anymore
-        self.phase = 'frozen_weights'
+        self.stage = 'fine_tuning'
     
     def get_symbolic_equivalent(self, memory_idx=None, return_equations=True):
         """Get the symbolic equivalent of the memory CBM model."""
