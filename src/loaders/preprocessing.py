@@ -1,5 +1,5 @@
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, default_collate
 from torch import nn
 from transformers import AutoProcessor, AutoModel, AutoImageProcessor
 from transformers import T5ForConditionalGeneration, T5Tokenizer
@@ -164,13 +164,17 @@ class EmbeddingExtractor:
         prevent the OS from killing the process due to excessive pinned-memory
         usage when the training batch size is large.
         """
+        collate_fn = getattr(original_loader, 'collate_fn', None)
+        if collate_fn is None or collate_fn is default_collate:
+            collate_fn = self._extraction_collate_fn
+
         return DataLoader(
             original_loader.dataset,
             batch_size=self.extraction_batch_size,
             shuffle=False,
             num_workers=0,
             pin_memory=False,
-            collate_fn=self._extraction_collate_fn,
+            collate_fn=collate_fn,
         )
 
     def produce_loaders(self, selected_concepts=None, task_names=None):
