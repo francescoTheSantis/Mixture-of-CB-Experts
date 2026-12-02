@@ -7,7 +7,7 @@ import scienceplots
 import warnings
 import yaml
 from tqdm import tqdm
-from show_results import result_figs, regression_datasets, MEMORY_MODELS_LIST, COMPLEXITY_METRICS_LIST, models_order, model_styles, custom_order, NUMBER_OF_CLASSES_PER_DATASET
+from show_results import regression_datasets, MEMORY_MODELS_LIST, COMPLEXITY_METRICS_LIST, models_order
 
 # Plot style 🤙🏻. 
 plt.style.use(['science', 'ieee', 'no-latex'])
@@ -40,68 +40,24 @@ def get_df_name(df):
     elif df=='mawps':
         return 'MAWPS'
 
-classes_x_dataset = {
-    'cub': 200,
-    'cub_incomplete': 200,
-    'awa2': 50,
-    'awa2_incomplete': 50,
-    'cifar10': 10,
-    'cifar100': 100,
-}
-
 
 #########################################
 ######### Data Extraction ###############
 #########################################
 
-def get_exp_from_path_cached(paths, cache_name, output_path):
-    """
-    Cached wrapper for get_exp_from_path function.
-    
-    Args:
-        paths: List of paths to process
-        cache_name: Name identifier for this experiment (e.g., 'sr_ablation', 'memory_ablation')
-        output_path: Base output path where cache directory will be created
-    
-    Returns:
-        Tuple of (performance_df, other_data) as returned by get_exp_from_path
-    """
-    # Create cache directory
-    cache_dir = os.path.join(output_path, 'cached_results')
-    os.makedirs(cache_dir, exist_ok=True)
-    
-    # Generate cache filename based on experiment name and parameters
-    cache_file = os.path.join(cache_dir, f'{cache_name}_equations.csv')
-    
-    # Check if cache exists
-    if os.path.exists(cache_file):
-        print(f"Loading cached results for {cache_name} from {cache_file}")
-        performance = pd.read_csv(cache_file)
-        # Return tuple to match original function signature
-        return performance
-    else:
-        print(f"No cache found for {cache_name}. Computing results...")
-        # Call the original function
-        performance = get_exp_from_path(paths)
-        
-        # Save to cache
-        print(f"Saving results to cache: {cache_file}")
-        performance.to_csv(cache_file, index=False)
-        
-        return performance
-
 def get_exp_from_path(paths):
     from src.utils.complexity import compute_complexity
+    from src.metrics import f1_acc_metrics
     from sympy import sympify, symbols
-    
+
     # Collect all the experiments in the given paths
     exps_path = []
-    lmr_paths = []
     for path in paths:
         if os.path.exists(path):
             experiment_dir = os.listdir(path)
             for exp in experiment_dir:
-                exps_path += [os.path.join(path, exp, e) for e in os.listdir(os.path.join(path, exp)) if 'multirun' not in e]
+                if os.path.isdir(os.path.join(path, exp)):  # skip stray files next to the sweep folders
+                    exps_path += [os.path.join(path, exp, e) for e in os.listdir(os.path.join(path, exp)) if 'multirun' not in e]
 
     performance = pd.DataFrame()
 
@@ -142,17 +98,20 @@ def get_exp_from_path(paths):
                         d['concept_mae'] = result['test/c/mae'].iloc[-1]
                     else:
                         d['concept_acc'] = result['test/c/acc'].iloc[-1]
-                
+
+                # Per-sample test predictions (used for the macro F1 and the equation complexity)
+                predictions_file = os.path.join(exp, 'logs/experiment_metrics/test_predictions_per_sample.csv')
+                df_pred = pd.read_csv(predictions_file) if os.path.exists(predictions_file) else None
+
+                # Macro F1 is not logged at test time: compute it from the stored predictions
+                if d['task_type'] == 'classification' and df_pred is not None \
+                        and {'y_true', 'y_pred'} <= set(df_pred.columns):
+                    d['task_f1'] = f1_acc_metrics(df_pred['y_true'].astype(int), df_pred['y_pred'].astype(int))[0]
+
                 # Compute complexity for equations if available (skip for cem, blackbox, licem, dcr)
                 if conf['model']['metadata']['name'] not in ['cem', 'blackbox', 'licem', 'dcr']:
-                    predictions_file = os.path.join(exp, 'logs/experiment_metrics/test_predictions_per_sample.csv')
-                    if os.path.exists(predictions_file):
+                    if df_pred is not None:
                         try:
-                            # with timeout(3):  # 3 second timeout
-                            #     df_pred = pd.read_csv(predictions_file)
-
-                            df_pred = pd.read_csv(predictions_file)
-
                             # Check if 'equation' column exists
                             if 'equation' in df_pred.columns:
                                 # The variables of the equations are the concept names
@@ -216,42 +175,12 @@ def get_intervention_from_path(
         selected_memory_size=1
 ):
 
-    if apply_filter:
-        # Eliminate Feynman datasets from custom_order
-        custom_order = [d for d in custom_order if not d.startswith('feynman')]
+    # Load every run. With apply_filter=True keep one memory size per (dataset, memory model):
+    # the known number of mechanisms (fixed_memory) if available, otherwise (classification)
+    # the size with the best mean accuracy at p_int=1. Memoryless models are always kept.
+    fixed_memory = fixed_memory or {}
 
-        # Create the filtered_exps dict
-        # If the dataset in fixed memory, filter the experiments to keep only those with memory_size equal to the fixed memory
-        filtered_exps = []
-        if fixed_memory is not None:
-            for dataset in custom_order:
-                if dataset not in fixed_memory.keys():
-                    for model in model_styles.keys():
-                        if model in MEMORY_MODELS_LIST:
-                            filtered_exps.append({
-                                'dataset': dataset,
-                                'model': model,
-                                'memory_size': selected_memory_size
-                            })
-                else:
-                    for model in model_styles.keys():
-                        if model in MEMORY_MODELS_LIST:
-                            mem_size = fixed_memory[dataset]
-                            filtered_exps.append({
-                                'dataset': dataset,
-                                'model': model,
-                                'memory_size': mem_size
-                        }) 
-        else:          
-            for dataset in custom_order:
-                for model in model_styles.keys():
-                    if model in MEMORY_MODELS_LIST:
-                        filtered_exps.append({
-                        'dataset': dataset,
-                        'model': model,
-                        'memory_size': selected_memory_size
-                    })
-
+        # 
     performance = pd.DataFrame()
 
     # Collect all the experiments in the given paths
@@ -261,7 +190,8 @@ def get_intervention_from_path(
         if os.path.exists(path):
             experiment_dir = os.listdir(path)
             for exp in experiment_dir:
-                exps_path += [os.path.join(path, exp, e) for e in os.listdir(os.path.join(path, exp)) if 'multirun' not in e]
+                if os.path.isdir(os.path.join(path, exp)):  # skip stray files next to the sweep folders
+                    exps_path += [os.path.join(path, exp, e) for e in os.listdir(os.path.join(path, exp)) if 'multirun' not in e]
 
     for exp in exps_path:
         conf_file = os.path.join(exp, '.hydra/config.yaml')
@@ -344,16 +274,16 @@ def get_intervention_from_path(
         criteria = pd.DataFrame(filtered_exps_with_best)
         filtered_performance = performance.merge(criteria, on=criteria.columns.tolist(), how="inner")
 
-        # If the model belong to cbm_linear, licem, dcr, cem, blackbox, add them to performance
-        memoryless_models = performance[performance['model'].isin(['cbm_linear', 'cbm_mlp', 'licem', 'dcr', 'cem', 'blackbox'])]
-        filtered_performance = pd.concat([filtered_performance, memoryless_models], ignore_index=True)
+        # Warn when the known number of mechanisms was never run (e.g. mnist_arithmetic run with 3 instead of 4)
+        for row in criteria.drop_duplicates().itertuples():
+            ran = performance[(performance['dataset'] == row.dataset) & (performance['model'] == row.model)]
+            if not ran.empty and row.memory_size not in ran['memory_size'].values:
+                print(f"[Warning] {row.model} on {row.dataset}: memory size {row.memory_size} was not run "
+                      f"(available: {sorted(ran['memory_size'].unique())}); it will be missing from the intervention plot.")
 
-        # lin symbolic cbm with memory size 1 is cbm_linear
-        cbm = performance[(performance['model']=='linear_symbolic_cbm') & (performance['memory_size']==1)]
-        cbm['model'] = 'cbm_linear'
-        filtered_performance = pd.concat([filtered_performance, cbm], ignore_index=True)
-
-        return filtered_performance
+        # Memoryless models (not in MEMORY_MODELS_LIST) are always kept
+        memoryless_models = performance[~performance['model'].isin(MEMORY_MODELS_LIST)]
+        return pd.concat([filtered_performance, memoryless_models], ignore_index=True)
 
 ##########################################
 ######## Data Processing #################
@@ -376,7 +306,7 @@ def compute_avg_and_uncertainty(performance, custom_order, complexity_metric='vi
     performance = performance.sort_values(by=['dataset', 'memory_size'])
 
     # Set cmb_linear's memory_size to 1 and licem/dcr's memory_size to 500
-    performance.loc[performance['model'].isin(['cmb_linear', 'cem', 'blackbox']), 'memory_size'] = 1
+    performance.loc[performance['model'].isin(['cbm_linear', 'cem', 'blackbox']), 'memory_size'] = 1
     performance.loc[performance['model'].isin(['licem', 'dcr']), 'memory_size'] = 500
 
     num_seeds = performance['seed'].nunique()
@@ -478,7 +408,7 @@ def plot_intervention_results(
     custom_order=None,
     model_styles=None,
     relative_accuracy=True,
-    out_dir=None,
+    out_file=None,
     ranges=None,
     regression_ranges=None,
 ):
@@ -679,13 +609,19 @@ def plot_intervention_results(
             for model in models_in_data:
                 model_data = grouped_data[grouped_data['model'] == model]
                 style = model_styles.get(model, {'marker': 'o', 'color': 'black', 'size': 10, 'name': model})
-                
+
+                # Legend label: memory models show the memory size used in this panel, e.g. "Lin-M-CBE (4)"
+                label = style['name']
+                if model in MEMORY_MODELS_LIST:
+                    sizes = sorted(data.loc[data['model'] == model, 'memory_size'].unique())
+                    label = f"{style['name']} ({', '.join(str(s) for s in sizes)})"
+
                 # Plot the line and markers
                 ax.plot(model_data['p_int'], model_data['mean_metric'],
-                       marker=style['marker'], 
-                       color=style['color'], 
-                       markersize=style['size'], 
-                       label=style['name'],
+                       marker=style['marker'],
+                       color=style['color'],
+                       markersize=style['size'],
+                       label=label,
                        markeredgecolor='black',
                        markeredgewidth=0.1,
                        alpha=0.8,
@@ -710,7 +646,7 @@ def plot_intervention_results(
                         'marker': style['marker'],
                         'color': style['color'],
                         'markersize': style['size'],
-                        'label': style['name'],
+                        'label': label,
                         'markeredgecolor': 'black',
                         'markeredgewidth': 0.1,
                         'alpha': 0.8,
@@ -758,6 +694,9 @@ def plot_intervention_results(
         ax.minorticks_off()
         ax.grid(True, alpha=0.3, zorder=0)
         ax.yaxis.set_major_formatter(FuncFormatter(lambda x, _: f'{x:.2f}'))
+        # One legend per panel (memory sizes differ across datasets). Broken axes get theirs after tight_layout.
+        if not use_broken_axis:
+            ax.legend(fontsize=0.7 * tick_font['size'], frameon=True)
     
     # Hide empty subplots and check if we can place legend in missing subplot
     legend_in_subplot = False
@@ -789,30 +728,6 @@ def plot_intervention_results(
                 legend_in_subplot = True
                 legend_ax = axes[1][col]
     
-    # Filter the style according to the models' names which are present in the df
-    filtered_styles = {name: style for name, style in model_styles.items() if name in df['model'].values}
-
-    # Create custom legend handles ordered by models_order
-    custom_handles = [plt.Line2D([0], [0], marker=filtered_styles[model]['marker'], color='w', markerfacecolor=filtered_styles[model]['color'], markersize=filtered_styles[model]['size']+10, label=filtered_styles[model]['name'], markeredgewidth=0.5, markeredgecolor='black') for model in models_order if model in filtered_styles]
-
-    # Place legend either in empty subplot or below plots
-    if legend_in_subplot:
-        legend_ax.set_visible(True)
-        legend_ax.axis('off')  # Hide axes
-        legend_ax.legend(handles=custom_handles, loc='center', ncol=1, fontsize=tick_font['size'], frameon=True)
-    else:
-        # Create a single legend below the plots
-        fig.legend(
-            handles=custom_handles,
-            loc='lower center',
-            ncol=(len(custom_handles) + 1) // 2,  # Split legend into two rows
-            fontsize=tick_font['size'],
-            frameon=True,
-            bbox_to_anchor=(0.5, -0.3),
-            columnspacing=1.0,
-            handletextpad=0.5
-        )
-
     plt.tight_layout()
     
     # Create broken axes after tight_layout to get correct positions
@@ -922,16 +837,53 @@ def plot_intervention_results(
                     va='center',
                     ha='center')
         
+        ax_bottom.legend(fontsize=0.7 * tick_font['size'], frameon=True)
+
         # Update axes array reference
         axes[row][col] = ax_bottom
     
-    str_store = "cls_noise_" + str(classification_noise).replace('.', '') + "_reg_noise_" + str(regression_noise).replace('.', '')
-    suffix = 'relative_accuracy_difference' if relative_accuracy else 'absolute_accuracy'
-    os.makedirs(f'{out_dir}/intervention/{suffix}', exist_ok=True)
-    plt.savefig(f'{out_dir}/intervention/{suffix}/{str_store}.pdf')
-    plt.show()
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    plt.savefig(out_file)
+    plt.close(fig)
 
-def plot_pareto_front(performance, model_styles, title_font, label_font, tick_font, custom_order, complexity_metric='visitation_length', ranges=None, regression_ranges=None):
+def plot_concept_percentage(performance, model_styles, title_font, label_font, tick_font, custom_order, out_file):
+    """
+    Concept-size ablation: accuracy (y) vs concept percentage (x).
+    One column per dataset, one line per model (mean ± 95% CI over seeds), shared legend below.
+    """
+    datasets = [d for d in custom_order if d in performance['dataset'].unique()]
+    fig, axes = plt.subplots(1, len(datasets), figsize=(6 * len(datasets), 6), squeeze=False)
+
+    for ax, dataset in zip(axes[0], datasets):
+        data = performance[performance['dataset'] == dataset]
+        for model in [m for m in models_order if m in data['model'].unique()]:
+            stats = data[data['model'] == model].groupby('concept_percentage')['task_acc'].agg(['mean', 'std', 'count'])
+            mean = 100 * stats['mean']
+            ci = 100 * 1.96 * stats['std'].fillna(0) / np.sqrt(stats['count'])
+            style = model_styles[model]
+            ax.plot(stats.index, mean, marker=style['marker'], color=style['color'], markersize=style['size'],
+                    markeredgecolor='black', markeredgewidth=0.1, alpha=0.8, label=style['name'])
+            ax.fill_between(stats.index, mean - ci, mean + ci, color=style['color'], alpha=0.2)
+
+        ax.set_title(get_df_name(dataset), fontdict=title_font)
+        ax.set_xlabel('Concept percentage', fontdict=label_font)
+        ax.tick_params(axis='both', which='major', labelsize=tick_font['size'])
+        ax.minorticks_off()
+        ax.grid(True, alpha=0.3, zorder=0)
+    axes[0][0].set_ylabel('Accuracy (%)', fontdict=label_font)
+
+    # Shared legend below the panels (models deduplicated across datasets)
+    handles = {label: h for ax in axes[0] for h, label in zip(*ax.get_legend_handles_labels())}
+    fig.legend(handles.values(), handles.keys(), loc='upper center', bbox_to_anchor=(0.5, 0.0),
+               ncol=len(handles), fontsize=tick_font['size'], frameon=True)
+
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(out_file), exist_ok=True)
+    plt.savefig(out_file, bbox_inches='tight')  # 'tight' keeps the legend below the axes in the file
+    plt.close(fig)
+
+
+def plot_pareto_front(performance, model_styles, title_font, label_font, tick_font, custom_order, complexity_metric='visitation_length', ranges=None, regression_ranges=None, out_dir='results'):
     """
     Plot Pareto front for model complexity vs accuracy.
     
@@ -1710,5 +1662,7 @@ def plot_pareto_front(performance, model_styles, title_font, label_font, tick_fo
             axes[row][0] = ax_bottom
     
     # Save the figure with complexity metric in the filename
-    save_path = os.path.join(result_figs, f'pareto_front_{complexity_metric}.pdf')
+    os.makedirs(out_dir, exist_ok=True)
+    save_path = os.path.join(out_dir, f'pareto_front_{complexity_metric}.pdf')
     plt.savefig(save_path)
+    plt.close(fig)
