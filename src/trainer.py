@@ -139,9 +139,9 @@ class Trainer:
         if ckpt_path is None:
             ckpt_path = f"{self.checkpoint_dir}/best_model.ckpt"
         
-        # For bool_symbolic_cbm, the model already has the symbolic predictor in memory
+        # For bool_m_cbe, the model already has the symbolic predictor in memory
         # and the checkpoint was saved manually (not by Lightning), so skip ckpt loading
-        if self.cfg.model.metadata.name == 'bool_symbolic_cbm':
+        if self.cfg.model.metadata.name == 'bool_m_cbe':
             self.trainer.test(self.model, test_dataloader)
         else:
             self.trainer.test(self.model, test_dataloader, ckpt_path=ckpt_path)
@@ -244,7 +244,9 @@ class Trainer:
             # Run symbolic substitution to create the SymbolicPredictor
             self.model.model.symbolic_substitution(equations)
 
-        elif model_name == 'bool_symbolic_cbm':
+        elif model_name == 'bool_m_cbe':
+            epochs = self.cfg.max_epochs
+
             # Boolean Symbolic CBM: collect data, run PySR with Boolean ops, substitute, NO fine-tuning
             self.model.eval()
             self.model = self.model.to(self.cfg.gpus[0])

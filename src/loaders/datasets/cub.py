@@ -22,9 +22,16 @@ Specifically, here: https://github.com/yewsiang/ConceptBottleneck/blob/master/CU
 
 ################################################################################
 
-[IMPORTANT] After downloading the files, they need to follow the following
-structure:
+[IMPORTANT] If the files are missing, `CUBDataset(download=True)` (default)
+downloads them automatically into `root` with the following structure:
 
+    root/                       (e.g. DATA_PATH/CUB200)
+    ├── class_attr_data_10/     (Koh et al. pre-processed splits)
+    │   ├── train.pkl
+    │   ├── val.pkl
+    │   └── test.pkl
+    ├── images/                 (CUB_200_2011 images, one folder per class)
+    ├── attributes/ parts/ classes.txt images.txt ...
 
 This loader has been adapted/inspired by that of found in Koh et al.'s
 repository (https://github.com/yewsiang/ConceptBottleneck/blob/master/CUB/cub_loader.py)
@@ -33,15 +40,21 @@ as well as in Espinosa Zarlenga and Barbiero's et al.'s repository
 """
 
 
+import logging
 import numpy as np
 import os
 import pickle
+import shutil
+import tarfile
 import torch
 import torchvision.transforms as transforms
 
 from collections import defaultdict
 from PIL import Image
 from torch.utils.data import Dataset
+from torchvision.datasets.utils import download_url
+
+logger = logging.getLogger(__name__)
 
 ########################################################
 ## GENERAL DATASET GLOBAL VARIABLES
@@ -51,6 +64,18 @@ N_CLASSES = 200
 
 # CAN BE OVERWRITTEN WITH AN ENV VARIABLE CUB_DIR
 CUB_DIR = os.environ.get("CUB_DIR", './CUB200/')
+
+SPLITS = ('train', 'val', 'test')
+
+# The .pkl split files (Koh et al. pre-processing) are hosted in the CEM repo
+PKL_URL = (
+    "https://raw.githubusercontent.com/mateoespinosa/cem/main/"
+    "cem/data/CUB200/class_attr_data_10"
+)
+IMAGES_URL = (
+    "https://data.caltech.edu/records/65de6-vp158/files/"
+    "CUB_200_2011.tgz?download=1"
+)
 
 
 #########################################################
@@ -702,6 +727,12 @@ for i, concept_name in enumerate(list(
     group = concept_name[:concept_name.find("::")]
     CONCEPT_GROUP_MAP[group].append(i)
 
+# Names of the 112 concepts selected by Koh et al., in the same order as the
+# `attribute_label` vectors stored in the pkl files. Any concept index used by
+# this loader (e.g. `selected_concepts`) is a position in THIS list, not in
+# CONCEPT_SEMANTICS.
+SELECTED_CONCEPT_NAMES = [CONCEPT_SEMANTICS[i] for i in SELECTED_CONCEPTS]
+
 
 
 # Definitions from CUB (certainties.txt)
@@ -717,6 +748,66 @@ DEFAULT_UNC_MAP = [
 
 def identity(x):
     return x
+
+
+##########################################################
+## Download Helpers
+##########################################################
+
+def is_cub_ready(root):
+    """True if `root` contains the three split pkl files and `images/`."""
+    pkl_ok = all(
+        os.path.isfile(os.path.join(root, 'class_attr_data_10', f'{s}.pkl'))
+        for s in SPLITS
+    )
+    return pkl_ok and os.path.isdir(os.path.join(root, 'images'))
+
+
+def download_cub(root):
+    """Download the CUB pkl splits and the CUB_200_2011 images into `root`.
+
+    Only the missing parts are downloaded. The content of the `CUB_200_2011/`
+    folder inside the archive is moved directly into `root`.
+    """
+    os.makedirs(root, exist_ok=True)
+
+    # 1) Koh et al. pre-processed split files
+    class_attr_dir = os.path.join(root, 'class_attr_data_10')
+    os.makedirs(class_attr_dir, exist_ok=True)
+    for split in SPLITS:
+        if not os.path.isfile(os.path.join(class_attr_dir, f'{split}.pkl')):
+            logger.info(f"Downloading CUB {split}.pkl into {class_attr_dir}")
+            download_url(
+                f"{PKL_URL}/{split}.pkl", class_attr_dir, filename=f'{split}.pkl'
+            )
+
+    # 2) Images (CUB_200_2011.tgz, ~1.1GB)
+    if not os.path.isdir(os.path.join(root, 'images')):
+        tgz_path = os.path.join(root, 'CUB_200_2011.tgz')
+        if not os.path.isfile(tgz_path):
+            logger.info(f"Downloading CUB_200_2011.tgz into {root}")
+            download_url(IMAGES_URL, root, filename='CUB_200_2011.tgz')
+
+        logger.info(f"Extracting {tgz_path}")
+        with tarfile.open(tgz_path, 'r:gz') as tar:
+            try:
+                tar.extractall(path=root, filter='data')
+            except TypeError:  # Python < 3.12
+                tar.extractall(path=root)
+
+        # Flatten: move root/CUB_200_2011/* into root/
+        extracted = os.path.join(root, 'CUB_200_2011')
+        if os.path.isdir(extracted):
+            for item in os.listdir(extracted):
+                src = os.path.join(extracted, item)
+                dst = os.path.join(root, item)
+                if os.path.isdir(dst):
+                    shutil.rmtree(dst)
+                elif os.path.exists(dst):
+                    os.remove(dst)
+                shutil.move(src, dst)
+            os.rmdir(extracted)
+        os.remove(tgz_path)
 
 ##########################################################
 ## Helper Functions
@@ -759,19 +850,26 @@ class CUBDataset(Dataset):
         unc_map=DEFAULT_UNC_MAP,
         selected_concepts=None,
         training_augment=True,
+        download=True,
     ):
         """
         TODO: Define different arguments
         """
-        if not (os.path.exists(root) and os.path.isdir(root)):
-            raise ValueError(
-                f'Provided CUB data directory "{root}" is not a valid or '
-                f'an existing directory.'
-            )
+        if not is_cub_ready(root):
+            if download:
+                download_cub(root)
+            else:
+                raise ValueError(
+                    f'CUB data not found in "{root}" (expected '
+                    f'class_attr_data_10/{{train,val,test}}.pkl and images/). '
+                    f'Set download=True to fetch it automatically.'
+                )
         assert split in ['train', 'val', 'test'], (
             f"CUB split must be in ['train', 'val', 'test'] but got '{split}'"
         )
         self.split = split
+        # `root` is the CUB folder itself (e.g. DATA_PATH/CUB200), containing
+        # `images/` and `class_attr_data_10/`
         base_dir = os.path.join(root, 'class_attr_data_10')
         self.pkl_file_path = os.path.join(base_dir, f'{split}.pkl')
         self.name = 'CUB'
@@ -806,9 +904,25 @@ class CUBDataset(Dataset):
         if selected_concepts is None:
             selected_concepts = list(range(len(SELECTED_CONCEPTS)))
         self.selected_concepts = selected_concepts
-        selected_names = [CONCEPT_SEMANTICS[i] for i in selected_concepts]
+        selected_names = [SELECTED_CONCEPT_NAMES[i] for i in selected_concepts]
         self.concept_names = self.concept_attr_names = list(selected_names)
         self.task_names = self.task_attr_names = CLASS_NAMES
+
+    def _remap_image_path(self, img_path):
+        """Remap the absolute path stored in a pkl entry to the local root.
+
+        The Koh et al. pkl files embed absolute paths from their cluster, e.g.
+        '/juice/.../datasets/CUB_200_2011/images/<class>/<file>.jpg'.
+        We keep the 'images/<class>/<file>.jpg' part and join it with root.
+        """
+        marker = 'CUB_200_2011/'
+        idx = img_path.find(marker)
+        if idx != -1:
+            return os.path.join(self.root, img_path[idx + len(marker):])
+        idx = img_path.find('images/')
+        if idx != -1:
+            return os.path.join(self.root, img_path[idx:])
+        return img_path
 
     def __len__(self):
         return len(self.data)
@@ -817,20 +931,7 @@ class CUBDataset(Dataset):
         img_data = self.data[idx]
         img_path = img_data['img_path']
         if self.path_transform is None:
-            # This is needed if the dataset is downloaded from the original
-            # CBM paper's repository/experiment code
-            img_path = img_path.replace(
-                '/juice/scr/scr102/scr/thaonguyen/CUB_supervision/datasets/',
-                self.root
-            )
-            try:
-                img = Image.open(img_path).convert('RGB')
-            except:
-                img_path_split = img_path.split('/')
-                img_path = '/'.join(
-                    img_path_split[:2] + [self.split] + img_path_split[2:]
-                )
-                img = Image.open(img_path).convert('RGB')
+            img = Image.open(self._remap_image_path(img_path)).convert('RGB')
         else:
             img = Image.open(self.path_transform(img_path)).convert('RGB')
 

@@ -43,7 +43,8 @@ def is_valid_experiment(cfg: DictConfig):
     """ 
     Check if the experiment is valid based on the dataset and model combination.
     """
-    if cfg.dataset.metadata.task == 'regression' and cfg.model.metadata.name in ['dcr', 'cmr']:
+    # bool_m_cbe fits Boolean rules (AND/OR/NOT) on binarized targets: not meaningful for regression
+    if cfg.dataset.metadata.task == 'regression' and cfg.model.metadata.name in ['dcr', 'cmr', 'bool_m_cbe']:
         raise ValueError(f"The experiment is not valid. Please check the configuration.\n\
                          {cfg.model.metadata.name} cannot be applied to regression tasks.")
 
@@ -524,13 +525,15 @@ def subsample_based_on_y_hat(y_target, subsample_size):
     samples_per_bin[non_empty_bins] = np.maximum(samples_per_bin[non_empty_bins], 1)
     
     selected_indices = []
-    
+
+    # Group sample indices by bin with a single stable sort: bins come out in order 0..n_bins-1
+    # and indices are ascending within each bin, exactly as np.where(bin_indices == bin_idx)[0]
+    # would return them (this keeps the np.random.choice calls, and thus the RNG stream, identical).
+    order = np.argsort(bin_indices, kind='stable')
+    bins = np.split(order, np.cumsum(bin_counts)[:-1])
+
     # Sample from each bin
-    for bin_idx in range(n_bins):
-        # Find all indices in this bin
-        bin_mask = bin_indices == bin_idx
-        bin_sample_indices = np.where(bin_mask)[0]
-        
+    for bin_idx, bin_sample_indices in enumerate(bins):
         if len(bin_sample_indices) == 0:
             continue
         
@@ -541,7 +544,10 @@ def subsample_based_on_y_hat(y_target, subsample_size):
             selected = np.random.choice(bin_sample_indices, size=n_to_select, replace=False)
             selected_indices.extend(selected)
     
-    # If we haven't reached subsample_size, randomly sample more from remaining pool
+    # If we haven't reached subsample_size, randomly sample more from remaining pool.
+    # NOTE: keep the set difference as is. Python set iteration order is not ascending in general,
+    # and np.random.choice depends on the order of the pool: replacing this with np.setdiff1d
+    # would change which samples are drawn for a given seed.
     if len(selected_indices) < subsample_size:
         remaining_needed = subsample_size - len(selected_indices)
         all_indices = set(range(n_samples))
@@ -574,21 +580,97 @@ def subsampling(X_memory):
     else:
         X_np = X_memory
     
-    # Find unique rows
-    unique_rows = np.unique(X_np, axis=0)
-    
+    # Find unique rows (sorted lexicographically) and, for each sample, the unique row it maps to
+    _, inverse, counts = np.unique(X_np, axis=0, return_inverse=True, return_counts=True)
+    inverse = inverse.reshape(-1)  # NumPy 2.0.0 returns a 2D inverse when axis is given
+
+    # Group sample indices by unique row with a single stable sort: groups come out in the order
+    # of the unique rows and indices are ascending within each group, exactly as
+    # np.where((X_np == unique_row).all(axis=1))[0] would return them. This avoids an
+    # O(n_unique * n_samples * n_features) scan while keeping the RNG stream identical.
+    order = np.argsort(inverse, kind='stable')
+    groups = np.split(order, np.cumsum(counts)[:-1])
+
     selected_indices = []
-    
+
     # Select exactly one sample for each unique row
-    for unique_row in unique_rows:
-        # Find all indices in the original data that match this unique row
-        matching_indices = np.where((X_np == unique_row).all(axis=1))[0]
-        
+    for matching_indices in groups:
         # Randomly select one index
         selected = np.random.choice(matching_indices, size=1, replace=False)
         selected_indices.extend(selected)
-    
+
     return np.array(selected_indices)
+
+def get_slot_assignment(stored_selector_probs, output_idx):
+    """
+    Return, for each stored sample, the memory slot selected (argmax of the selector
+    probabilities) for the given output. Computed once per output and reused for every slot.
+
+    Args:
+        stored_selector_probs: Tensor of shape (batch, memory_size, n_outputs, n_samples)
+        output_idx: Index of the output
+    Returns:
+        Flattened tensor of selected memory slot indices
+    """
+    output_selector_probs = stored_selector_probs[:, :, output_idx, :]  # (batch, memory_size, n_samples)
+    return output_selector_probs.argmax(dim=1).flatten()
+
+def select_slot_samples(
+        stored_concepts,
+        stored_targets,
+        slot_assignment,
+        memory_idx,
+        output_idx,
+        task,
+        disjoint_training,
+        subsample_size=2000
+    ):
+    """
+    Collect the samples routed to a memory slot for a given output and subsample them
+    to keep symbolic regression cheap.
+
+    Subsampling criterion:
+      - classification + disjoint training: one random sample per unique concept pattern
+      - classification + joint training (n > subsample_size): stratified sampling on y_hat
+      - regression (n > subsample_size): uniform random sampling without replacement
+      - otherwise: no subsampling
+
+    Args:
+        stored_concepts: Tensor of shape (n_samples, n_concepts)
+        stored_targets: Tensor of shape (n_samples, n_outputs)
+        slot_assignment: Output of get_slot_assignment for this output
+        memory_idx: Index of the memory slot
+        output_idx: Index of the output
+        task: 'classification' or 'regression'
+        disjoint_training: Whether disjoint training is used
+        subsample_size: Maximum number of samples (not applied to the disjoint classification case)
+    Returns:
+        X_memory, y_target, n_samples_for_memory (number of samples before subsampling)
+    """
+    memory_mask = (slot_assignment == memory_idx).numpy()
+    n_samples_for_memory = memory_mask.sum()
+
+    # Filter concepts and targets for this memory slot and output
+    X_memory = stored_concepts[memory_mask]  # [n_samples_memory, n_concepts]
+    y_target = stored_targets[memory_mask, output_idx]  # [n_samples_memory]
+
+    if n_samples_for_memory == 0:
+        return X_memory, y_target, n_samples_for_memory
+
+    if task == 'classification' and disjoint_training:
+        indices = subsampling(X_memory)
+    elif task == 'classification' and not disjoint_training and n_samples_for_memory > subsample_size:
+        indices = subsample_based_on_y_hat(y_target, subsample_size)
+    elif task == 'regression' and n_samples_for_memory > subsample_size:
+        indices = np.random.choice(n_samples_for_memory, size=subsample_size, replace=False)
+    else:
+        indices = None
+
+    if indices is not None:
+        X_memory = X_memory[indices]
+        y_target = y_target[indices]
+
+    return X_memory, y_target, n_samples_for_memory
 
 def symbolic_regression(
         stored_concepts, 
@@ -657,39 +739,22 @@ def symbolic_regression(
     # We need to process each output independently
     for output_idx in range(output_size):
         output_name = y_names[output_idx] if output_idx < len(y_names) else f"y_{output_idx}"
-        
+
+        # Memory slot selected for each sample for this output (argmax over the memory dimension)
+        slot_assignment = get_slot_assignment(stored_selector_probs, output_idx)
+
         # For each memory slot, collect samples where this memory was selected for this output
         for memory_idx in range(memory_size):
-            # Get samples where this memory slot was selected for this specific output
-            # stored_selector_probs shape: (batch, memory_size, n_outputs, n_samples)
-            # Get argmax along memory dimension (dim=2) for this output
-            output_selector_probs = stored_selector_probs[:, :, output_idx, :]  # (batch, memory_size, n_samples)
-            memory_mask = (output_selector_probs.argmax(dim=1).flatten() == memory_idx).numpy()
-            n_samples_for_memory = memory_mask.sum()
-            
-            # Filter concepts and targets for this memory slot and output
-            X_memory = stored_concepts[memory_mask]  # [n_samples_memory, n_concepts]
-            y_target = stored_targets[memory_mask, output_idx]  # [n_samples_memory]
-            
+            X_memory, y_target, n_samples_for_memory = select_slot_samples(
+                stored_concepts, stored_targets, slot_assignment,
+                memory_idx, output_idx, task, disjoint_training
+            )
+
             # Skip if no samples for this memory slot
             if n_samples_for_memory == 0:
                 print(f"Memory slot {memory_idx}, output '{output_name}' has no samples. Using zero equation.")
                 all_equations[memory_idx][output_name] = sp.sympify("0")
                 continue
-            
-            subsample_size = 2000
-            if task == 'classification' and disjoint_training:
-                indices = subsampling(X_memory)
-            elif task == 'classification' and not disjoint_training and n_samples_for_memory > subsample_size:
-                indices = subsample_based_on_y_hat(y_target, subsample_size)
-            elif task == 'regression' and n_samples_for_memory > subsample_size:
-                indices = np.random.choice(n_samples_for_memory, size=subsample_size, replace=False)
-            else:
-                indices = None
-
-            if indices is not None:
-                X_memory = X_memory[indices]
-                y_target = y_target[indices]
 
             # Validate data: check for NaN and Inf values
             if np.isnan(X_memory).sum()>0 or np.isinf(X_memory).sum()>0:
@@ -860,37 +925,22 @@ def multiple_symbolic_regression(
         # We need to process each output independently
         for output_idx in range(output_size):
             output_name = y_names[output_idx] if output_idx < len(y_names) else f"y_{output_idx}"
-            
+
+            # Memory slot selected for each sample for this output (argmax over the memory dimension)
+            slot_assignment = get_slot_assignment(stored_selector_probs, output_idx)
+
             # For each memory slot, collect samples where this memory was selected for this output
             for memory_idx in range(memory_size):
-                # Get samples where this memory slot was selected for this specific output
-                output_selector_probs = stored_selector_probs[:, :, output_idx, :]  # (batch, memory_size, n_samples)
-                memory_mask = (output_selector_probs.argmax(dim=1).flatten() == memory_idx).numpy()
-                n_samples_for_memory = memory_mask.sum()
-                
-                # Filter concepts and targets for this memory slot and output
-                X_memory = stored_concepts[memory_mask]  # [n_samples_memory, n_concepts]
-                y_target = stored_targets[memory_mask, output_idx]  # [n_samples_memory]
-                
+                X_memory, y_target, n_samples_for_memory = select_slot_samples(
+                    stored_concepts, stored_targets, slot_assignment,
+                    memory_idx, output_idx, task, disjoint_training
+                )
+
                 # Skip if no samples for this memory slot
                 if n_samples_for_memory == 0:
                     print(f"Memory slot {memory_idx}, output '{output_name}' has no samples. Using zero equation.")
                     all_equations[memory_idx][output_name] = sp.sympify("0")
                     continue
-                
-                subsample_size = 2000
-                if task == 'classification' and disjoint_training:
-                    indices = subsampling(X_memory)
-                elif task == 'classification' and not disjoint_training and n_samples_for_memory > subsample_size:
-                    indices = subsample_based_on_y_hat(y_target, subsample_size)
-                elif task == 'regression' and n_samples_for_memory > subsample_size:
-                    indices = np.random.choice(n_samples_for_memory, size=subsample_size, replace=False)
-                else:
-                    indices = None
-
-                if indices is not None:
-                    X_memory = X_memory[indices]
-                    y_target = y_target[indices]
 
                 # Validate data: check for NaN and Inf values
                 if np.isnan(X_memory).sum()>0 or np.isinf(X_memory).sum()>0:

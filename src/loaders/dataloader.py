@@ -16,6 +16,7 @@ import random
 from env import DATA_PATH
 from src.loaders.preprocessing import EmbeddingExtractor, TextEmbeddingExtractor
 from src.loaders.dataset_factory import get_dataset
+from src.loaders.datasets.cifar.cifar_metadata import ensure_cifar_metadata
 from src.loaders.datasets.cub import (
     SELECTED_CONCEPTS as cub_selected_concepts,
     CONCEPT_SEMANTICS as cub_concept_semantics,
@@ -47,6 +48,24 @@ CUB_CONCEPT_NAMES = [
 ]
 
 
+def _remap_groups_to_columns(groups, selected_idxes):
+    """Remap group indexes to columns of the reduced concept vector.
+
+    The datasets keep only the concepts in `selected_idxes`, in that order,
+    so column j of the concept vector holds concept `selected_idxes[j]`.
+    `groups` maps group names to indexes in the full concept list; this
+    returns the same groups expressed as columns of the reduced vector,
+    dropping groups with no selected concept.
+    """
+    col_of = {idx: col for col, idx in enumerate(selected_idxes)}
+    remapped = {}
+    for k, v in groups.items():
+        cols = [col_of[idx] for idx in v if idx in col_of]
+        if len(cols) > 0:
+            remapped[k] = cols
+    return remapped
+
+
 class loader(object):
     """
     Data loader class to manage loading, preprocessing, and batching of various datasets.
@@ -68,6 +87,7 @@ class loader(object):
         class_attributes=None,
         extract_embeddings=True,
         data_path=None,
+        data_folder=None,
         dataset_already_created=False,
         formulas=None,
         seed=42,
@@ -89,6 +109,7 @@ class loader(object):
         self.task_names = class_attributes
         self.extract_embeddings = extract_embeddings
         self.data_path = data_path
+        self.data_folder = data_folder
         self.dataset_already_created = dataset_already_created
         self.formulas = formulas
         self.seed = seed
@@ -146,13 +167,12 @@ class loader(object):
                 CUB_CONCEPT_NAMES.index(x) for x in selected_concepts
             ]
             
-            # Filter groups according to selected concepts
-            self.incomplete_cub_groups = {}
-            for k, v in cub_concept_groups.items():
-                idxs = [idx for idx in self.selected_concept_idxes if idx in v]
-                if len(idxs) > 0:
-                    self.incomplete_cub_groups[k] = idxs
-            
+            # Filter groups according to selected concepts and express them
+            # as columns of the reduced concept vector
+            self.incomplete_cub_groups = _remap_groups_to_columns(
+                cub_concept_groups, self.selected_concept_idxes
+            )
+
             self.CUB_CONCEPT_NAMES = selected_concepts
         
         # Handle CUB incomplete with concept groups
@@ -166,15 +186,14 @@ class loader(object):
             self.selected_concept_idxes = list(itertools.chain.from_iterable(
                 self.incomplete_cub_groups.values()
             ))
+            # Indexes are positions in the 112 selected concepts
             self.CUB_CONCEPT_NAMES = [
-                x for i, x in enumerate(cub_concept_semantics) 
-                if i in self.selected_concept_idxes
+                CUB_CONCEPT_NAMES[i] for i in self.selected_concept_idxes
             ]
-            # Reset indexes in groups
-            cnt = 0
-            for k, v in self.incomplete_cub_groups.items():
-                self.incomplete_cub_groups[k] = list(range(len(v)))
-                cnt += len(v)
+            # Express groups as columns of the reduced concept vector
+            self.incomplete_cub_groups = _remap_groups_to_columns(
+                self.incomplete_cub_groups, self.selected_concept_idxes
+            )
         
         # Handle AWA2 incomplete
         if self.selected_concepts is not None and self.name == 'awa2_incomplete':
@@ -182,27 +201,22 @@ class loader(object):
                 awa2_concept_semantics.index(x) for x in self.selected_concepts
             ]
             
-            # Filter groups according to selected concepts
-            self.incomplete_awa2_groups = {}
-            for k, v in awa2_concept_groups.items():
-                idxs = [idx for idx in self.selected_concept_idxes if idx in v]
-                if len(idxs) > 0:
-                    self.incomplete_awa2_groups[k] = idxs
-            
-            # Reset indexes in groups
-            cnt = 0
-            for k, v in self.incomplete_awa2_groups.items():
-                self.incomplete_awa2_groups[k] = list(range(len(v)))
-                cnt += len(v)
+            # Filter groups according to selected concepts and express them
+            # as columns of the reduced concept vector
+            self.incomplete_awa2_groups = _remap_groups_to_columns(
+                awa2_concept_groups, self.selected_concept_idxes
+            )
         
         # Handle CIFAR10/100
         if self.name in ['cifar10', 'cifar100']:
             # Read concept and task names
-            with open(f"{DATA_PATH}{self.name}/{self.name}_filtered.txt", "r") as file:
+            cifar_dir = os.path.join(DATA_PATH, self.name)
+            ensure_cifar_metadata(cifar_dir, self.name)
+            with open(os.path.join(cifar_dir, f"{self.name}_filtered.txt"), "r") as file:
                 concept_list = [line.strip() for line in file]
             self.concept_names_cifar = concept_list
-            
-            with open(f"{DATA_PATH}{self.name}/{self.name}_classes.txt", "r") as file:
+
+            with open(os.path.join(cifar_dir, f"{self.name}_classes.txt"), "r") as file:
                 task_label_list = [line.strip() for line in file]
             self.task_names_cifar = task_label_list
             
@@ -277,18 +291,24 @@ class loader(object):
             params['selected_concept_idxes'] = self.selected_concept_idxes
             params['concept_percentage'] = self.concept_percentage
             params['incomplete_cub_groups'] = self.incomplete_cub_groups
-        
+            if self.data_folder is not None:
+                params['data_folder'] = self.data_folder
+
         if self.name in ['awa2', 'awa2_incomplete']:
             params['selected_concept_idxes'] = self.selected_concept_idxes
             params['incomplete_awa2_groups'] = self.incomplete_awa2_groups
-        
+            if self.data_folder is not None:
+                params['data_folder'] = self.data_folder
+
         if self.name == 'celeba':
             params['task_names'] = self.task_names
             params['transform'] = self.transform
         
         if self.name in ['cifar10', 'cifar100']:
             params['concept_idxs_cifar'] = self.concept_idxs_cifar
-        
+            # Device used by CLIP to create the concept labels (first run only)
+            params['device'] = self.device
+
         if self.name in ['dsprites_simple', 'dsprites_complex']:
             params['selected_concepts'] = self.selected_concepts
             params['formulas'] = self.formulas

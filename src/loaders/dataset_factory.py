@@ -212,30 +212,34 @@ class DatasetFactory:
         selected_concept_idxes=None, 
         concept_percentage=None,
         incomplete_cub_groups=None,
+        data_folder='CUB200',
         **kwargs
     ):
         """Create CUB dataset (full or incomplete)"""
+        root = os.path.join(DATA_PATH, data_folder)
         train_dataset = CUBDataset(
-            root=DATA_PATH, split='train', 
+            root=root, split='train',
             selected_concepts=selected_concept_idxes
         )
         val_dataset = CUBDataset(
-            root=DATA_PATH, split='val',
+            root=root, split='val',
             selected_concepts=selected_concept_idxes
         )
         test_dataset = CUBDataset(
-            root=DATA_PATH, split='test',
+            root=root, split='test',
             selected_concepts=selected_concept_idxes
         )
         
         # Determine concept names
+        # selected_concept_idxes are positions in the 112 selected concepts
+        # (CUB_CONCEPT_NAMES), not in the full 312-attribute list
         if selected_concept_idxes is not None:
             concept_names = [
-                cub_concept_semantics[i] for i in selected_concept_idxes
+                CUB_CONCEPT_NAMES[i] for i in selected_concept_idxes
             ]
         else:
             concept_names = CUB_CONCEPT_NAMES
-        
+
         task_names = cub_class_names
         concept_groups = incomplete_cub_groups if incomplete_cub_groups else cub_concept_groups
         
@@ -282,10 +286,11 @@ class DatasetFactory:
     def create_awa2_dataset(
         selected_concept_idxes=None,
         incomplete_awa2_groups=None,
+        data_folder='Animals_with_Attributes2',
         **kwargs
     ):
         """Create AwA2 dataset (full or incomplete)"""
-        path = os.path.join(DATA_PATH, 'Animals_with_Attributes2')
+        path = os.path.join(DATA_PATH, data_folder)
         
         train_dataset = AwA2Dataset(
             root=path, split='train',
@@ -340,15 +345,19 @@ class DatasetFactory:
         )
     
     @staticmethod
-    def create_cifar_dataset(name, concept_idxs_cifar, **kwargs):
-        """Create CIFAR10 or CIFAR100 dataset"""
+    def create_cifar_dataset(name, concept_idxs_cifar, device=None, **kwargs):
+        """Create CIFAR10 or CIFAR100 dataset.
+
+        `device` is only used to compute the CLIP concept labels the first
+        time the dataset is created.
+        """
         if name == 'cifar10':
             train_dataset, test_dataset = get_CIFAR10_CBM_dataloader(
-                DATA_PATH, concept_idxs_cifar
+                DATA_PATH, concept_idxs_cifar, device=device
             )
         else:  # cifar100
             train_dataset, test_dataset = get_CIFAR100_CBM_dataloader(
-                DATA_PATH, concept_idxs_cifar
+                DATA_PATH, concept_idxs_cifar, device=device
             )
         
         train_size = int(0.9 * len(train_dataset))
@@ -358,10 +367,11 @@ class DatasetFactory:
         )
         
         # Read concept and task names from files
-        with open(f"{DATA_PATH}{name}/{name}_filtered.txt", "r") as file:
+        cifar_dir = os.path.join(DATA_PATH, name)
+        with open(os.path.join(cifar_dir, f"{name}_filtered.txt"), "r") as file:
             all_concept_names = [line.strip() for line in file]
-        
-        with open(f"{DATA_PATH}{name}/{name}_classes.txt", "r") as file:
+
+        with open(os.path.join(cifar_dir, f"{name}_classes.txt"), "r") as file:
             task_names = [line.strip() for line in file]
         
         # Filter concept names based on selected indices

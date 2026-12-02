@@ -9,6 +9,7 @@ import sys
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '../../../..'))
 from env import HOME, DATA_PATH
+from src.loaders.datasets.cifar.cifar_metadata import ensure_cifar_metadata
 
 
 def _check_cifar_data_exists(datapath, cifar_name="cifar10"):
@@ -40,7 +41,7 @@ def _check_cifar_data_exists(datapath, cifar_name="cifar10"):
     return False
 
 
-def _create_cifar_concepts(cifar_name="cifar10"):
+def _create_cifar_concepts(cifar_name="cifar10", device=None):
     """Create CIFAR concept labels by running the creation script."""
     print(f"\n{'='*60}")
     print(f"{cifar_name.upper()} concept labels not found!")
@@ -52,7 +53,7 @@ def _create_cifar_concepts(cifar_name="cifar10"):
     from .cifar_creation import main as create_cifar_main
     
     try:
-        create_cifar_main(cifar_name)
+        create_cifar_main(cifar_name, device=device)
         print(f"\n{'='*60}")
         print(f"{cifar_name.upper()} concept labels created successfully!")
         print(f"{'='*60}\n")
@@ -65,12 +66,15 @@ def _create_cifar_concepts(cifar_name="cifar10"):
         )
 
 
-def get_CIFAR10_CBM_dataloader(datapath, selected_idxs=None):
-    datapath = datapath + "cifar10/"
-    
+def get_CIFAR10_CBM_dataloader(datapath, selected_idxs=None, device=None):
+    datapath = os.path.join(datapath, "cifar10")
+
+    # Download classes / concept set files if missing
+    ensure_cifar_metadata(datapath, "cifar10")
+
     # Check if concept labels exist, create if not
     if not _check_cifar_data_exists(datapath, "cifar10"):
-        _create_cifar_concepts("cifar10")
+        _create_cifar_concepts("cifar10", device=device)
     
     image_datasets = {
         "train": CIFAR10_CBM_dataloader(
@@ -108,7 +112,7 @@ class CIFAR10_CBM_dataloader(datasets.CIFAR10):
                 ]
             )
             self.concepts = (
-                torch.load(kwargs["root"] + f"cifar10_train_concept_labels.pt") * 1
+                torch.load(os.path.join(kwargs["root"], "cifar10_train_concept_labels.pt")) * 1
             )
         else:
             self.transform = transforms.Compose(
@@ -121,7 +125,7 @@ class CIFAR10_CBM_dataloader(datasets.CIFAR10):
                 ]
             )
             self.concepts = (
-                torch.load(kwargs["root"] + f"cifar10_test_concept_labels.pt") * 1
+                torch.load(os.path.join(kwargs["root"], "cifar10_test_concept_labels.pt")) * 1
             )
 
     def __getitem__(self, idx):

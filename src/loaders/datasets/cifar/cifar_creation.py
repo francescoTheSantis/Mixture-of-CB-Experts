@@ -21,12 +21,23 @@ import sys
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '../../../..'))
 from env import HOME, DATA_PATH
+from src.loaders.datasets.cifar.cifar_metadata import ensure_cifar_metadata
 
 
-def main(cifar):
-    model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32", use_safetensors=True)
+def main(cifar, device=None):
+    # Device used to run CLIP (e.g. 'cuda:1' or 'cpu'). Defaults to the first
+    # GPU if available, otherwise CPU.
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Computing {cifar} concept labels with CLIP on {device}")
+
+    # NOTE: do not force use_safetensors=True: this repo only ships
+    # pytorch_model.bin / tf_model.h5 / flax_model.msgpack (no model.safetensors)
+    model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32")
     processor = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
-    with open(f"{DATA_PATH}{cifar}/{cifar}_filtered.txt", "r") as file:
+    cifar_dir = os.path.join(DATA_PATH, cifar)
+    ensure_cifar_metadata(cifar_dir, cifar)
+    with open(os.path.join(cifar_dir, f"{cifar}_filtered.txt"), "r") as file:
         # Read the contents of the file
         concept_list = [line.strip() for line in file]
     # Adding negated concepts
@@ -54,11 +65,11 @@ def main(cifar):
     # Load imagenet from folder
     if cifar == "cifar10":
         cifar_data = torchvision.datasets.CIFAR10(
-            root=f"{DATA_PATH}/{cifar}", train=True, transform=transform, download=True
+            root=cifar_dir, train=True, transform=transform, download=True
         )
     else:
         cifar_data = torchvision.datasets.CIFAR100(
-            root=f"{DATA_PATH}/{cifar}", train=True, transform=transform, download=True
+            root=cifar_dir, train=True, transform=transform, download=True
         )
     data_loader = torch.utils.data.DataLoader(
         cifar_data,
@@ -67,12 +78,12 @@ def main(cifar):
         num_workers=15,
         pin_memory=False,
     )
-    model.to("cuda")
+    model.to(device)
 
     ### Getting the text embeddings once s.t. they don't need to be recomputed every time.
     with torch.no_grad():
         for i, (inputs, target) in enumerate(data_loader):
-            inputs.to("cuda")
+            inputs.to(device)
             inputs["pixel_values"] = inputs["pixel_values"].squeeze(1)
             inputs["input_ids"] = inputs["input_ids"][0]
             inputs["attention_mask"] = inputs["attention_mask"][0]
@@ -101,11 +112,11 @@ def main(cifar):
 
         if cifar == "cifar10":
             cifar_data = torchvision.datasets.CIFAR10(
-                root=f"{DATA_PATH}/{cifar}", train=split, transform=transform, download=True
+                root=cifar_dir, train=split, transform=transform, download=True
             )
         else:
             cifar_data = torchvision.datasets.CIFAR100(
-                root=f"{DATA_PATH}/{cifar}", train=split, transform=transform, download=True
+                root=cifar_dir, train=split, transform=transform, download=True
             )
         data_loader = torch.utils.data.DataLoader(
             cifar_data,
@@ -117,7 +128,7 @@ def main(cifar):
         data_storage = []
         with torch.no_grad():
             for i, (inputs, target) in enumerate(tqdm(data_loader, desc=f"Processing {cifar} set")):
-                inputs.to("cuda")
+                inputs.to(device)
                 inputs["pixel_values"] = inputs["pixel_values"].squeeze(1)
                 inputs["input_ids"] = inputs["input_ids"][0]
                 inputs["attention_mask"] = inputs["attention_mask"][0]
@@ -165,7 +176,7 @@ def main(cifar):
             name = "train"
         else:
             name = "test"
-        torch.save(data_storage, f"{DATA_PATH}/{cifar}/{cifar}_{name}_concept_labels.pt")
+        torch.save(data_storage, os.path.join(cifar_dir, f"{cifar}_{name}_concept_labels.pt"))
 
 
 if __name__ == "__main__":

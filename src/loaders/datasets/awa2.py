@@ -9,15 +9,30 @@ and the code accompanying their paper "Energy-Based Concept Bottleneck Models:
 Unifying Prediction, Concept Intervention, and Probabilistic Interpretations"
 
 The data can be downloaded from: https://cvml.ista.ac.at/AwA2/
+If missing, `AwA2Dataset(download=True)` (default) downloads it automatically
+into `root` with the following structure:
+
+    root/                       (e.g. DATA_PATH/Animals_with_Attributes2)
+    ├── JPEGImages/<class>/*.jpg
+    ├── classes.txt
+    ├── predicate-matrix-binary.txt
+    ├── predicates.txt ...
 
 """
+import logging
 import numpy as np
 import os
+import shutil
+import subprocess
+import zipfile
 import torch
 import torchvision.transforms as transforms
 
 from PIL import Image
 from torch.utils.data import Dataset
+from torchvision.datasets.utils import download_url
+
+logger = logging.getLogger(__name__)
 
 ########################################################
 ## GENERAL DATASET GLOBAL VARIABLES
@@ -27,6 +42,14 @@ N_CLASSES = 50
 
 # CAN BE OVERWRITTEN WITH AN ENV VARIABLE DATASET_DIR
 DATASET_DIR = os.environ.get("DATASET_DIR", 'data/AwA2/')
+
+# Only the files needed by this loader: base files (classes, predicate
+# matrices) and images (~13GB). Pre-extracted ResNet features and the xlsa17
+# zero-shot splits are not used.
+URLS = [
+    "https://cvml.ista.ac.at/AwA2/AwA2-base.zip",
+    "https://cvml.ista.ac.at/AwA2/AwA2-data.zip",
+]
 
 
 #########################################################
@@ -210,6 +233,80 @@ CONCEPT_GROUPS = {
 }
 
 
+##########################################################
+## Download Helpers
+##########################################################
+
+def is_awa2_ready(root):
+    """True if `root` contains the base files and one image folder per class."""
+    if not (
+        os.path.isfile(os.path.join(root, 'classes.txt'))
+        and os.path.isfile(os.path.join(root, 'predicate-matrix-binary.txt'))
+    ):
+        return False
+    img_dir = os.path.join(root, 'JPEGImages')
+    return all(os.path.isdir(os.path.join(img_dir, c)) for c in CLASS_NAMES)
+
+
+def _zip_is_valid(path):
+    try:
+        with zipfile.ZipFile(path) as z:
+            return z.testzip() is None
+    except zipfile.BadZipFile:
+        return False
+
+
+def _download_file(url, dest):
+    """Download `url` to `dest`, preferring wget (resume + retries)."""
+    if shutil.which('wget') is not None:
+        subprocess.run(
+            ['wget', '-c', '--tries=5', '-O', dest, url], check=True
+        )
+    else:
+        download_url(url, os.path.dirname(dest), filename=os.path.basename(dest))
+
+
+def download_awa2(root, max_retries=3):
+    """Download and extract AwA2 into `root`.
+
+    Each zip is CRC-checked after download and re-downloaded if corrupted.
+    The content of the nested `Animals_with_Attributes2/` folder is moved
+    directly into `root`.
+    """
+    os.makedirs(root, exist_ok=True)
+    for url in URLS:
+        dest = os.path.join(root, url.split('/')[-1])
+        for attempt in range(1, max_retries + 1):
+            logger.info(f"Downloading {url} (attempt {attempt}/{max_retries})")
+            _download_file(url, dest)
+            if _zip_is_valid(dest):
+                break
+            logger.warning(f"{dest} is corrupted, deleting and retrying")
+            os.remove(dest)
+        else:
+            raise RuntimeError(
+                f"Failed to download a valid {os.path.basename(dest)} after "
+                f"{max_retries} attempts."
+            )
+        logger.info(f"Extracting {dest}")
+        with zipfile.ZipFile(dest) as z:
+            z.extractall(root)
+        os.remove(dest)
+
+    # Flatten: move root/Animals_with_Attributes2/* into root/
+    extracted = os.path.join(root, 'Animals_with_Attributes2')
+    if os.path.isdir(extracted) and os.path.abspath(extracted) != os.path.abspath(root):
+        for item in os.listdir(extracted):
+            src = os.path.join(extracted, item)
+            dst = os.path.join(root, item)
+            if os.path.isdir(dst):
+                shutil.rmtree(dst)
+            elif os.path.exists(dst):
+                os.remove(dst)
+            shutil.move(src, dst)
+        os.rmdir(extracted)
+
+
 
 class AwA2Dataset(Dataset):
     """
@@ -227,6 +324,7 @@ class AwA2Dataset(Dataset):
         selected_concepts=None,
         seed=42,
         save_split=False,
+        download=True,
     ):
         self.root = root
         self.training_augment = training_augment
@@ -234,11 +332,16 @@ class AwA2Dataset(Dataset):
         self.concept_transform = concept_transform or identity_transform
         self.name = 'AwA2'
 
-        if not os.path.exists(self.root):
-            raise ValueError(
-                f'{self.root} does not exist yet. Please download the '
-                f'dataset first.'
-            )
+        if not is_awa2_ready(self.root):
+            if download:
+                download_awa2(self.root)
+            else:
+                raise ValueError(
+                    f'AwA2 data not found in "{self.root}" (expected '
+                    f'classes.txt, predicate-matrix-binary.txt and '
+                    f'JPEGImages/<class>/). Set download=True to fetch it '
+                    f'automatically.'
+                )
 
         if split == 'train':
             self.transform = get_transform_awa2(
