@@ -128,7 +128,7 @@ COMPLEXITY = {f'complexity_{m}': name for m, name in COMPLEXITY_COLUMN_NAMES.ite
 INTERVENTION_METRICS = {'accuracy': 'Accuracy', 'f1': 'F1 (macro)', 'mae': 'MAE', 'mse': 'MSE'}
 TED_METRICS = {'ted': 'TED', 'ted_norm': 'TED (norm.)'}
 LATEX_KEYS = {'dataset': 'Dataset', 'model': 'Model', 'memory_size': 'Memory', 'p_int': '$p_{int}$',
-              'concept_percentage': 'Concept \\%'}
+              'concept_percentage': 'Concept \\%', 'expression': 'Expression'}
 
 
 def main():
@@ -155,11 +155,14 @@ def main():
                 table[col] *= 100
         save_tables(table, ['dataset', 'model', 'memory_size'], {**CLS_METRICS, **REG_METRICS, **COMPLEXITY}, TEST_DIR)
 
-        # TED between the learned and the ground-truth equations (regression datasets, symbolic models only)
-        if 'ted' in perf:
-            ted = perf[perf['dataset'].isin(regression_datasets) & perf['ted'].notna()]
+        # TED between the learned and the ground-truth equations (regression datasets, symbolic models only):
+        # one row per ground-truth expression, averaged over seeds
+        if 'ted_per_gt' in perf:
+            runs = perf[perf['dataset'].isin(regression_datasets) & perf['ted_per_gt'].notna()]
+            ted = pd.DataFrame([{'seed': run.seed, 'dataset': run.dataset, 'model': run.model, **entry}
+                                for run in runs.itertuples() for entry in run.ted_per_gt])
             if not ted.empty:
-                save_tables(ted, ['dataset', 'model', 'memory_size'], TED_METRICS, TED_DIR)
+                save_tables(ted, ['dataset', 'model', 'expression'], TED_METRICS, TED_DIR)
 
         # Pareto fronts: error vs complexity, one plot per complexity metric
         for metric in COMPLEXITY_METRICS_LIST:

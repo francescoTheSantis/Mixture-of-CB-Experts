@@ -201,28 +201,41 @@ def ted_weighted_normalized(a: Node, b: Node,
     return ted_weighted(a, b, node_weight, rename_cost) / denom
 
 
-def assigned_ted(learned: Sequence[Basic], true: Sequence[Basic], **cost_kwargs) -> Tuple[float, float]:
+def assigned_ted(learned: Sequence[Basic], true: Sequence[Basic], **cost_kwargs) -> list[Tuple[float, float]]:
     """
-    Assign each learned expression to the true expression with the lowest TED and
-    average the assigned TEDs over the learned expressions.
+    Greedy assignment of learned expressions to true expressions by TED, without replacement:
+    repeatedly take the (learned, true) pair with the lowest TED among those still free,
+    assign it, and remove both from the pool.
 
-    Returns (mean raw TED, mean normalized TED), where the normalized TED of an
-    assigned pair is TED / max(|T_learned|, |T_true|). NaN if either list is empty.
+    Returns, for each true expression (same order as `true`), (raw TED, normalized TED) of its
+    assigned learned expression, where normalized = TED / max(|T_learned|, |T_true|).
+    True expressions left without a learned one (fewer learned than true) get (NaN, NaN).
     """
+    nan = float('nan')
+    result = [(nan, nan)] * len(true)
     if len(learned) == 0 or len(true) == 0:
-        return float('nan'), float('nan')
+        return result
 
     node_weight, rename_cost = make_costs(**cost_kwargs)
     learned_trees = [sympy_to_tree(e) for e in learned]
     true_trees = [sympy_to_tree(e) for e in true]
 
-    raw, norm = [], []
-    for lt in learned_trees:
-        # TED to every true expression, keep the closest one
-        dists = [(ted_weighted(lt, tt, node_weight, rename_cost), tt) for tt in true_trees]
-        best, best_tree = min(dists, key=lambda x: x[0])
-        denom = max(lt.size(node_weight), best_tree.size(node_weight))
-        raw.append(best)
-        norm.append(best / denom if denom > 0 else 0.0)
+    # TED for every (learned, true) pair, sorted from the closest
+    pairs = sorted(
+        (ted_weighted(lt, tt, node_weight, rename_cost), i, j)
+        for i, lt in enumerate(learned_trees)
+        for j, tt in enumerate(true_trees)
+    )
 
-    return sum(raw) / len(raw), sum(norm) / len(norm)
+    used_learned, used_true = set(), set()
+    for dist, i, j in pairs:
+        if i in used_learned or j in used_true:
+            continue
+        denom = max(learned_trees[i].size(node_weight), true_trees[j].size(node_weight))
+        result[j] = (dist, dist / denom if denom > 0 else 0.0)
+        used_learned.add(i)
+        used_true.add(j)
+        if len(used_true) == len(true_trees) or len(used_learned) == len(learned_trees):
+            break
+
+    return result

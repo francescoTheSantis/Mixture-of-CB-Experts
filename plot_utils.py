@@ -9,8 +9,7 @@ import yaml
 from tqdm import tqdm
 from show_results import (regression_datasets, MEMORY_MODELS_LIST, COMPLEXITY_METRICS_LIST, models_order,
                           custom_order, model_styles, CLS_METRICS, REG_METRICS, LATEX_KEYS)
-
-# Plot style 🤙🏻. 
+ 
 plt.style.use(['science', 'ieee', 'no-latex'])
 
 ########################################
@@ -153,9 +152,9 @@ def get_exp_from_path(paths):
                                 for metric in complexity_metrics:
                                     d[f'complexity_{metric}'] = complexity_totals[metric]
 
-                                # TED to the ground truth (regression only): each learned equation is assigned
-                                # to the true equation with the lowest TED, then the assigned TEDs are averaged.
-                                # Only for runs whose memory size equals the number of true equations.
+                                # TED to the ground truth (regression only): learned equations are greedily assigned
+                                # to the true ones by lowest TED, without replacement. One TED per true equation,
+                                # later averaged over seeds. Only for runs whose memory size equals the number of true equations.
                                 true_equations = conf['dataset'].get('equations')
                                 if d['task_type'] == 'regression' and true_equations \
                                         and d['memory_size'] == len(true_equations):
@@ -163,7 +162,10 @@ def get_exp_from_path(paths):
                                         # Ground truth uses c0, c1, ...: map them to the concept names (same order as the c_pred_* columns)
                                         gt_locals = {f'c{i}': symbols(var) for i, var in enumerate(vars)}
                                         true_exprs = [sympify(str(eq), locals=gt_locals) for eq in true_equations]
-                                        d['ted'], d['ted_norm'] = assigned_ted(learned_exprs, true_exprs)
+                                        d['ted_per_gt'] = [
+                                            {'expression': str(gt), 'ted': ted, 'ted_norm': ted_norm}
+                                            for gt, (ted, ted_norm) in zip(true_exprs, assigned_ted(learned_exprs, true_exprs))
+                                        ]
                                     except Exception as e:
                                         print(f"Error computing TED for {exp}: {e}")
 
@@ -455,6 +457,10 @@ def save_tables(df, keys, metrics, out_dir):
     for table in (csv, tex):
         table['dataset'] = table['dataset'].map(get_df_name)
         table['model'] = table['model'].map(lambda m: model_styles[m]['name'])
+    if 'expression' in tex:
+        # Render the expressions as LaTeX math (concept names contain '_', which would break the table)
+        from sympy import latex, sympify
+        tex['expression'] = tex['expression'].map(lambda e: f"${latex(sympify(e))}$")
     csv.to_csv(os.path.join(out_dir, 'all_results.csv'), index=False)
 
     for task, mask, drop in [('classification', ~is_reg, REG_METRICS), ('regression', is_reg, CLS_METRICS)]:
