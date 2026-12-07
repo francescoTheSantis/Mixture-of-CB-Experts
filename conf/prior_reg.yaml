@@ -14,10 +14,8 @@ hydra:
 
     # The additional list sweeper is used to pair each dataset with its specific number of mechanisms. 
     list_params:
-      dataset: dsprites_simple, pendulum, dsprites_complex, mnist_arithmetic, mawps
-      memory_size: 1, 1, 3, 4, 4
-
-disjoint_training: True
+      dataset: dsprites_simple, pendulum, mnist_arithmetic, mawps
+      memory_size: 1, 1, 4, 4
 
 gpus: [0]
 

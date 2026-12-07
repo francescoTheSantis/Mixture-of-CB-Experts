@@ -29,9 +29,7 @@ hydra:
         - resnet18
 
 memory_size: 2
-disjoint_training: true
-hard_concepts: True
 
-gpus: [1]
+gpus: [0]
 
 note: "concept_size_ablation" 

@@ -11,7 +11,7 @@ hydra:
       # The experiment will instantiate a directory even though the preprocessed
       # datasets will be stored in cache.
       # Eliminate directory after preprocessing if you want to save memory.
-      dir: preprocess/${now:%Y-%m-%d_%H-%M-%S} 
+      dir: output/preprocess/${now:%Y-%m-%d_%H-%M-%S} 
   sweeper:
     grid_params:
       seed: 1, 2, 3, 4, 5
@@ -48,7 +48,7 @@ hydra:
         - facebook/dinov2-base
         - facebook/dinov2-base
 
-use_stored_dataset: False # Set this parameter to False to preprocess the dataset from scratch.
+use_stored_dataset: True # Set this parameter to False to preprocess the dataset from scratch.
 extract_embeddings: True # Set this variable to true to preprocess the data using a pre-trained model.
 
 only_store_dataset: True # Only preprocess and store the dataset without training the model.
