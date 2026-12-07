@@ -18,6 +18,7 @@ EXCLUDED_FOLDERS = {CONCEPT_ABLATION, 'cached_results'}           # not part of 
 TEST_DIR = os.path.join('results', 'test_time_performance')       # test-time tables + Pareto plots
 INT_DIR = os.path.join('results', 'interventions')                # one subfolder per noise level
 CONCEPT_DIR = os.path.join('results', CONCEPT_ABLATION)           # concept-size ablation table + plot
+TED_DIR = os.path.join('results', 'ted')                          # TED to the ground-truth equations (regression)
 
 ######### Dataset and model styles #########
 
@@ -125,54 +126,9 @@ CLS_METRICS = {'task_acc': 'Accuracy', 'task_f1': 'F1 (macro)'}
 REG_METRICS = {'task_mae': 'MAE', 'task_mse': 'MSE'}
 COMPLEXITY = {f'complexity_{m}': name for m, name in COMPLEXITY_COLUMN_NAMES.items()}
 INTERVENTION_METRICS = {'accuracy': 'Accuracy', 'f1': 'F1 (macro)', 'mae': 'MAE', 'mse': 'MSE'}
+TED_METRICS = {'ted': 'TED', 'ted_norm': 'TED (norm.)'}
 LATEX_KEYS = {'dataset': 'Dataset', 'model': 'Model', 'memory_size': 'Memory', 'p_int': '$p_{int}$',
               'concept_percentage': 'Concept \\%'}
-
-
-def mean_ci(values, latex=False):
-    """'mean ± 95% CI' over seeds; NaN if there are no values, just the mean with a single seed."""
-    v = values.dropna()
-    if v.empty:
-        return np.nan
-    if len(v) == 1:
-        return f"{v.mean():.2f}"
-    ci = 1.96 * v.std() / np.sqrt(len(v))
-    if latex:
-        return f"${v.mean():.2f} \\scriptscriptstyle{{\\pm {ci:.2f}}}$"
-    return f"{v.mean():.2f} ± {ci:.2f}"
-
-
-def save_tables(df, keys, metrics, out_dir):
-    """
-    Save, for each group of `keys` (averaged over seeds):
-      - all_results.csv: every metric in `metrics` (NaN when a model/dataset doesn't have it)
-      - classification_results.{csv,tex}: without MAE/MSE
-      - regression_results.{csv,tex}: without accuracy/F1
-    """
-    os.makedirs(out_dir, exist_ok=True)
-    df = df.assign(_d=df['dataset'].map(custom_order.index), _m=df['model'].map(models_order.index))
-    groups = df.sort_values(['_d', '_m'] + keys[2:]).groupby(keys, sort=False)
-
-    def build(latex):
-        return pd.DataFrame([{**dict(zip(keys, key)),
-                              **{name: mean_ci(g[col], latex) if col in g else np.nan for col, name in metrics.items()}}
-                             for key, g in groups])
-
-    csv, tex = build(latex=False), build(latex=True)
-    is_reg = csv['dataset'].isin(regression_datasets)
-    for table in (csv, tex):
-        table['dataset'] = table['dataset'].map(get_df_name)
-        table['model'] = table['model'].map(lambda m: model_styles[m]['name'])
-    csv.to_csv(os.path.join(out_dir, 'all_results.csv'), index=False)
-
-    for task, mask, drop in [('classification', ~is_reg, REG_METRICS), ('regression', is_reg, CLS_METRICS)]:
-        if not mask.any():
-            continue
-        cols = [c for c in csv.columns if c not in drop.values()]
-        csv.loc[mask, cols].to_csv(os.path.join(out_dir, f'{task}_results.csv'), index=False)
-        tex.loc[mask, cols].rename(columns=LATEX_KEYS).to_latex(
-            os.path.join(out_dir, f'{task}_results.tex'), index=False, na_rep='--', escape=False, float_format='%.1f')
-    print(f"Saved tables to {out_dir}")
 
 
 def main():
@@ -198,6 +154,12 @@ def main():
             if col in table:
                 table[col] *= 100
         save_tables(table, ['dataset', 'model', 'memory_size'], {**CLS_METRICS, **REG_METRICS, **COMPLEXITY}, TEST_DIR)
+
+        # TED between the learned and the ground-truth equations (regression datasets, symbolic models only)
+        if 'ted' in perf:
+            ted = perf[perf['dataset'].isin(regression_datasets) & perf['ted'].notna()]
+            if not ted.empty:
+                save_tables(ted, ['dataset', 'model', 'memory_size'], TED_METRICS, TED_DIR)
 
         # Pareto fronts: error vs complexity, one plot per complexity metric
         for metric in COMPLEXITY_METRICS_LIST:

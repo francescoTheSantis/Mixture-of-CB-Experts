@@ -7,7 +7,8 @@ import scienceplots
 import warnings
 import yaml
 from tqdm import tqdm
-from show_results import regression_datasets, MEMORY_MODELS_LIST, COMPLEXITY_METRICS_LIST, models_order
+from show_results import (regression_datasets, MEMORY_MODELS_LIST, COMPLEXITY_METRICS_LIST, models_order,
+                          custom_order, model_styles, CLS_METRICS, REG_METRICS, LATEX_KEYS)
 
 # Plot style 🤙🏻. 
 plt.style.use(['science', 'ieee', 'no-latex'])
@@ -47,6 +48,7 @@ def get_df_name(df):
 
 def get_exp_from_path(paths):
     from src.utils.complexity import compute_complexity
+    from src.utils.ted import assigned_ted
     from src.metrics import f1_acc_metrics
     from sympy import sympify, symbols
 
@@ -139,16 +141,32 @@ def get_exp_from_path(paths):
                                 # Compute all complexity metrics
                                 complexity_metrics = COMPLEXITY_METRICS_LIST
                                 complexity_totals = {metric: 0 for metric in complexity_metrics}
-                                
+                                learned_exprs = []  # parsed learned equations, reused for the TED below
+
                                 for eq, _ in tqdm(cleaned_equation_counts.items(), desc=f"Complexity, {d['model']}, {d['dataset']}", leave=False):
                                     sympy_eq = sympify(eq, locals={var: symbols(var) for var in vars})
+                                    learned_exprs.append(sympy_eq)
                                     for metric in complexity_metrics:
                                         complexity_totals[metric] += compute_complexity(sympy_eq, metric=metric)
-                                
+
                                 # Store all complexity metrics
                                 for metric in complexity_metrics:
                                     d[f'complexity_{metric}'] = complexity_totals[metric]
-                        
+
+                                # TED to the ground truth (regression only): each learned equation is assigned
+                                # to the true equation with the lowest TED, then the assigned TEDs are averaged.
+                                # Only for runs whose memory size equals the number of true equations.
+                                true_equations = conf['dataset'].get('equations')
+                                if d['task_type'] == 'regression' and true_equations \
+                                        and d['memory_size'] == len(true_equations):
+                                    try:
+                                        # Ground truth uses c0, c1, ...: map them to the concept names (same order as the c_pred_* columns)
+                                        gt_locals = {f'c{i}': symbols(var) for i, var in enumerate(vars)}
+                                        true_exprs = [sympify(str(eq), locals=gt_locals) for eq in true_equations]
+                                        d['ted'], d['ted_norm'] = assigned_ted(learned_exprs, true_exprs)
+                                    except Exception as e:
+                                        print(f"Error computing TED for {exp}: {e}")
+
                         except Exception as e:
                             print(f"Error computing complexity for {exp}: {e}")
                 else:
@@ -309,8 +327,6 @@ def compute_avg_and_uncertainty(performance, custom_order, complexity_metric='vi
     performance.loc[performance['model'].isin(['cbm_linear', 'cem', 'blackbox']), 'memory_size'] = 1
     performance.loc[performance['model'].isin(['licem', 'dcr']), 'memory_size'] = 500
 
-    num_seeds = performance['seed'].nunique()
-
     # Multiply the accuracy values by 100 to convert them to percentages
     if 'task_acc' in performance.columns:
         performance['task_acc'] = performance['task_acc'] * 100
@@ -327,13 +343,16 @@ def compute_avg_and_uncertainty(performance, custom_order, complexity_metric='vi
         agg_dict_acc = {
             'mean_task': ('task_acc', 'mean'),
             'std_task': ('task_acc', 'std'),
+            'n_task': ('task_acc', 'count'),
             'mean_concept': ('concept_acc', 'mean'),
             'std_concept': ('concept_acc', 'std'),
+            'n_concept': ('concept_acc', 'count'),
             'task_type': ('task_type', 'first')
         }
         if complexity_col in performance.columns:
             agg_dict_acc['mean_complexity'] = (complexity_col, 'mean')
             agg_dict_acc['std_complexity'] = (complexity_col, 'std')
+            agg_dict_acc['n_complexity'] = (complexity_col, 'count')
         
         performance_acc = performance.dropna(subset=['task_acc']).groupby(['dataset', 'memory_size', 'model']).agg(
             **agg_dict_acc
@@ -343,13 +362,16 @@ def compute_avg_and_uncertainty(performance, custom_order, complexity_metric='vi
         agg_dict_mae = {
             'mean_task': ('task_mae', 'mean'),
             'std_task': ('task_mae', 'std'),
+            'n_task': ('task_mae', 'count'),
             'mean_concept': ('concept_mae', 'mean'),
             'std_concept': ('concept_mae', 'std'),
+            'n_concept': ('concept_mae', 'count'),
             'task_type': ('task_type', 'first')
         }
         if complexity_col in performance.columns:
             agg_dict_mae['mean_complexity'] = (complexity_col, 'mean')
             agg_dict_mae['std_complexity'] = (complexity_col, 'std')
+            agg_dict_mae['n_complexity'] = (complexity_col, 'count')
         
         performance_mae = performance.dropna(subset=['task_mae']).groupby(['dataset', 'memory_size', 'model']).agg(
             **agg_dict_mae
@@ -364,32 +386,85 @@ def compute_avg_and_uncertainty(performance, custom_order, complexity_metric='vi
         agg_dict_fallback = {
             'mean_task': (task_col, 'mean'),
             'std_task': (task_col, 'std'),
+            'n_task': (task_col, 'count'),
             'mean_concept': (concept_col, 'mean'),
             'std_concept': (concept_col, 'std'),
+            'n_concept': (concept_col, 'count'),
             'task_type': ('task_type', 'first')
         }
         if complexity_col in performance.columns:
             agg_dict_fallback['mean_complexity'] = (complexity_col, 'mean')
             agg_dict_fallback['std_complexity'] = (complexity_col, 'std')
+            agg_dict_fallback['n_complexity'] = (complexity_col, 'count')
         
         performance = performance.groupby(['dataset', 'memory_size', 'model']).agg(
             **agg_dict_fallback
         ).reset_index()
         performance['metric_type'] = 'accuracy' if 'acc' in task_col else 'mae'
 
-    # instead of the std compute the standard error at 95% confidence
-    performance['se_task'] = 1.96 * performance['std_task'] / np.sqrt(num_seeds)
-    performance['se_concept'] = 1.96 * performance['std_concept'] / np.sqrt(num_seeds)
-    
+    # 95% CI half-width, using the number of seeds actually available for each group
+    # (groups with a single seed have std = NaN, so no error bar is drawn for them)
+    performance['se_task'] = 1.96 * performance['std_task'] / np.sqrt(performance['n_task'])
+    performance['se_concept'] = 1.96 * performance['std_concept'] / np.sqrt(performance['n_concept'])
+
     # Compute standard error for complexity if it exists
     if 'std_complexity' in performance.columns:
-        performance['se_complexity'] = 1.96 * performance['std_complexity'] / np.sqrt(num_seeds)
+        performance['se_complexity'] = 1.96 * performance['std_complexity'] / np.sqrt(performance['n_complexity'])
 
     # Order the datasets according to custom_order and memory_size
     performance['dataset'] = pd.Categorical(performance['dataset'], categories=custom_order, ordered=True)
     performance = performance.sort_values(['dataset', 'memory_size'])
 
     return performance
+
+##########################################
+############### Tables ###################
+##########################################
+
+def mean_ci(values, latex=False):
+    """'mean ± 95% CI' over seeds; NaN if there are no values, just the mean with a single seed."""
+    v = values.dropna()
+    if v.empty:
+        return np.nan
+    if len(v) == 1:
+        return f"{v.mean():.2f}"
+    ci = 1.96 * v.std() / np.sqrt(len(v))
+    if latex:
+        return f"${v.mean():.2f} \\scriptscriptstyle{{\\pm {ci:.2f}}}$"
+    return f"{v.mean():.2f} ± {ci:.2f}"
+
+
+def save_tables(df, keys, metrics, out_dir):
+    """
+    Save, for each group of `keys` (averaged over seeds):
+      - all_results.csv: every metric in `metrics` (NaN when a model/dataset doesn't have it)
+      - classification_results.{csv,tex}: without MAE/MSE
+      - regression_results.{csv,tex}: without accuracy/F1
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    df = df.assign(_d=df['dataset'].map(custom_order.index), _m=df['model'].map(models_order.index))
+    groups = df.sort_values(['_d', '_m'] + keys[2:]).groupby(keys, sort=False)
+
+    def build(latex):
+        return pd.DataFrame([{**dict(zip(keys, key)),
+                              **{name: mean_ci(g[col], latex) if col in g else np.nan for col, name in metrics.items()}}
+                             for key, g in groups])
+
+    csv, tex = build(latex=False), build(latex=True)
+    is_reg = csv['dataset'].isin(regression_datasets)
+    for table in (csv, tex):
+        table['dataset'] = table['dataset'].map(get_df_name)
+        table['model'] = table['model'].map(lambda m: model_styles[m]['name'])
+    csv.to_csv(os.path.join(out_dir, 'all_results.csv'), index=False)
+
+    for task, mask, drop in [('classification', ~is_reg, REG_METRICS), ('regression', is_reg, CLS_METRICS)]:
+        if not mask.any():
+            continue
+        cols = [c for c in csv.columns if c not in drop.values()]
+        csv.loc[mask, cols].to_csv(os.path.join(out_dir, f'{task}_results.csv'), index=False)
+        tex.loc[mask, cols].rename(columns=LATEX_KEYS).to_latex(
+            os.path.join(out_dir, f'{task}_results.tex'), index=False, na_rep='--', escape=False, float_format='%.1f')
+    print(f"Saved tables to {out_dir}")
 
 ###########################################
 ######### Plotting Interventions ##########
@@ -1178,27 +1253,27 @@ def plot_pareto_front(performance, model_styles, title_font, label_font, tick_fo
                             'linestyle': 'none'
                         })
         
-        # Calculate and draw Pareto front (excluding cem, blackbox, and prior_symbolic_cbm)
+        # Calculate and draw Pareto front (excluding cem, blackbox, and prior_m_cbe)
         if all_points:
             # Sort points by complexity
             all_points.sort(key=lambda x: x[0])
-            
+
             # Find Pareto optimal points
             pareto_points = []
             for point in all_points:
                 complexity, y_val, y_err, model, memory_size = point
                 is_pareto = True
 
-                # Skip prior_symbolic_cbm from Pareto front
-                if model == 'prior_symbolic_cbm':
+                # Skip prior_m_cbe from Pareto front
+                if model == 'prior_m_cbe':
                     continue
-                
+
                 # For each point, check if it's dominated by any other point
                 for other_point in all_points:
                     other_complexity, other_y_val, other_y_err, other_model, other_memory_size = other_point
-                    
-                    # Skip prior_symbolic_cbm when checking dominance
-                    if other_model == 'prior_symbolic_cbm':
+
+                    # Skip prior_m_cbe when checking dominance
+                    if other_model == 'prior_m_cbe':
                         continue
                     
                     # A point is dominated if another point has both:

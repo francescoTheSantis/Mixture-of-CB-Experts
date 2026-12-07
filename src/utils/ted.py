@@ -199,3 +199,30 @@ def ted_weighted_normalized(a: Node, b: Node,
     if denom == 0:
         return 0.0
     return ted_weighted(a, b, node_weight, rename_cost) / denom
+
+
+def assigned_ted(learned: Sequence[Basic], true: Sequence[Basic], **cost_kwargs) -> Tuple[float, float]:
+    """
+    Assign each learned expression to the true expression with the lowest TED and
+    average the assigned TEDs over the learned expressions.
+
+    Returns (mean raw TED, mean normalized TED), where the normalized TED of an
+    assigned pair is TED / max(|T_learned|, |T_true|). NaN if either list is empty.
+    """
+    if len(learned) == 0 or len(true) == 0:
+        return float('nan'), float('nan')
+
+    node_weight, rename_cost = make_costs(**cost_kwargs)
+    learned_trees = [sympy_to_tree(e) for e in learned]
+    true_trees = [sympy_to_tree(e) for e in true]
+
+    raw, norm = [], []
+    for lt in learned_trees:
+        # TED to every true expression, keep the closest one
+        dists = [(ted_weighted(lt, tt, node_weight, rename_cost), tt) for tt in true_trees]
+        best, best_tree = min(dists, key=lambda x: x[0])
+        denom = max(lt.size(node_weight), best_tree.size(node_weight))
+        raw.append(best)
+        norm.append(best / denom if denom > 0 else 0.0)
+
+    return sum(raw) / len(raw), sum(norm) / len(norm)
